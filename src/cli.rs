@@ -33,37 +33,61 @@ pub struct Cli {
 #[derive(Debug, Clone, Args)]
 pub struct GlobalArgs {
   /// Dry run — show what would happen without changing anything.
-  #[arg(short = 'n', long, global = true)]
+  #[arg(short = 'n', long, global = true, help_heading = "Global Options")]
   pub dry_run: bool,
 
   /// Overwrite conflicting targets without asking.
-  #[arg(short = 'f', long, global = true, conflicts_with = "adopt")]
+  #[arg(
+    short = 'f',
+    long,
+    global = true,
+    conflicts_with = "adopt",
+    help_heading = "Global Options"
+  )]
   pub force: bool,
 
   /// Move conflicting target files into the package, then link (stow --adopt).
-  #[arg(long, global = true)]
+  #[arg(long, global = true, help_heading = "Global Options")]
   pub adopt: bool,
 
   /// Verbose output (-v per-package detail, -vv uncapped).
-  #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+  #[arg(
+    short,
+    long,
+    global = true,
+    action = clap::ArgAction::Count,
+    help_heading = "Global Options"
+  )]
   pub verbose: u8,
 
-  /// Authorize elevated root-mapped actions non-interactively (ADR 0001).
-  /// Without this, root-mapped actions prompt on a TTY and abort on non-TTY.
-  #[arg(long, global = true)]
+  /// Authorize root-mapped steps without prompting, for scripts.
+  ///
+  /// Example: `rustow link zsh --as-root`. Only the mapped system paths are
+  /// written through the configured helper; the rest of the run stays as your user.
+  #[arg(long, global = true, help_heading = "Global Options")]
   pub as_root: bool,
 
   /// Never read ~/.stowrc, even when no config file exists (overrides the fallback;
   /// can also be set with RUSTOW_NO_STOWRC=1).
-  #[arg(long, global = true)]
+  #[arg(long, global = true, help_heading = "Global Options")]
   pub no_stowrc: bool,
 
   /// Stow directory (source of packages); overrides config/env/stowrc.
-  #[arg(long, global = true, value_name = "DIR")]
+  #[arg(
+    long,
+    global = true,
+    value_name = "DIR",
+    help_heading = "Global Options"
+  )]
   pub dir: Option<PathBuf>,
 
   /// Link destination root; overrides config/env/stowrc.
-  #[arg(long, global = true, value_name = "DIR")]
+  #[arg(
+    long,
+    global = true,
+    value_name = "DIR",
+    help_heading = "Global Options"
+  )]
   pub target: Option<PathBuf>,
 }
 
@@ -138,7 +162,7 @@ pub enum Commands {
     /// Print machine-readable JSON.
     #[arg(long)]
     json: bool,
-    /// Only show packages in these states (repeatable): linked, partial, unlinked, conflict.
+    /// Only show packages in these states (repeatable).
     #[arg(long = "state", value_name = "STATE", value_enum)]
     states: Vec<StatusFilter>,
   },
@@ -191,7 +215,7 @@ pub enum ConfigCommands {
     #[arg(long, value_name = "PATH")]
     path: Option<PathBuf>,
   },
-  /// Adopt values from ~/.stowrc into config.toml (ADR 0004).
+  /// Adopt values from ~/.stowrc into config.toml.
   Migrate {
     /// Adopt without prompting.
     #[arg(long)]
