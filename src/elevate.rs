@@ -237,6 +237,19 @@ pub fn euid_is_zero() -> bool {
   }
 }
 
+/// Running rustow as root is intentional only with an explicit acknowledgement.
+/// Checked before dispatch so no command changes anything while running as root
+/// without `--as-root`, even on a TTY.
+pub fn require_root_acknowledgement(is_root: bool, as_root: bool) -> Result<()> {
+  if is_root && !as_root {
+    return Err(Error::Config(
+      "running as root requires --as-root to acknowledge the root run; re-run as your normal user or pass --as-root"
+        .to_string(),
+    ));
+  }
+  Ok(())
+}
+
 fn non_interactive_error() -> Error {
   Error::Config(
     "no interactive input available at the elevation prompt — re-run with --as-root to authorize elevated steps non-interactively".to_string(),

@@ -1319,6 +1319,19 @@ fn create_applies_root_mappings_via_elevate_stub() {
   assert!(log.contains("ln -s"), "elevated link via stub: {log}");
 }
 
+#[test]
+fn root_run_requires_explicit_acknowledgement() {
+  use rustow::elevate::require_root_acknowledgement;
+
+  assert!(require_root_acknowledgement(false, false).is_ok());
+  assert!(require_root_acknowledgement(true, true).is_ok());
+
+  let err = require_root_acknowledgement(true, false).unwrap_err();
+  let msg = err.to_string();
+  assert!(msg.contains("--as-root"), "hint missing: {msg}");
+  assert!(msg.contains("root"), "reason missing: {msg}");
+}
+
 /// A package with no root mapping still links normally through `create` — the
 /// new elevation gate must not interfere with the non-root route.
 #[test]

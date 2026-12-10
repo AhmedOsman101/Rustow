@@ -62,9 +62,9 @@ pub struct GlobalArgs {
 
   /// Confirm that running as root is intentional.
   ///
-  /// Example: `sudo rustow link zsh --as-root`. Root runs are unusual — rustow
-  /// normally runs as your current user. Without this flag, elevated steps
-  /// prompt on a TTY and abort when there is no TTY.
+  /// Required when rustow itself runs as root (e.g. `sudo rustow link zsh --as-root`);
+  /// without it the run aborts before changing anything. As a normal user this
+  /// flag skips the confirmation prompt for root-mapped steps.
   #[arg(long, global = true, help_heading = "Global Options")]
   pub as_root: bool,
 
@@ -716,6 +716,7 @@ fn prompt_init_adopt() -> Result<bool> {
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
+  elevate::require_root_acknowledgement(elevate::euid_is_zero(), cli.global.as_root)?;
   match cli.command {
     Commands::Config(cmd) => match cmd {
       ConfigCommands::Default => {

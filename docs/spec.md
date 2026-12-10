@@ -31,7 +31,7 @@ rustow targets Unix-like systems. On Windows it is supported only under Git Bash
 | `config init`                               | Write the default config to `$XDG_CONFIG_HOME/rustow/config.toml` (default `~/.config/rustow/config.toml`). Can pre-fill from an existing `.stowrc`/env when run interactively via the provenance prompt.                                                                                                                     |
 | `config migrate [--yes] [--dry-run] [--stowrc PATH]` | Adopt `~/.stowrc` values into `config.toml` without deleting the stowrc (ADR 0004); `--yes` skips the prompt, the global `--dry-run` previews, `--stowrc PATH` reads a custom stowrc.                                                                                                                  |
 
-Global flags: `-n|--dry-run`, `-f|--force`, `--adopt`, `-v|--verbose`, `--as-root` (authorize elevated root-mapped steps non-interactively; ADR 0001).
+Global flags: `-n|--dry-run`, `-f|--force`, `--adopt`, `-v|--verbose`, `--as-root` (acknowledge an intentional root run; for normal users it also skips the prompt for elevated root-mapped steps; ADR 0001).
 
 ## Link semantics
 
@@ -116,7 +116,7 @@ Some paths belong at absolute locations outside `target`. A package opts in via 
 - Root-mapped paths are withheld from the ordinary walk: they never fold, never refold, and are excluded from the package's fold/link/unlink decisions. Their absolute destinations still go through the normal two-phase conflict detection.
 - `status` counts these links in the package's row with a `root` note. `unlink` removes exactly the mapped links at their absolute destinations, leaving user-home links at the same relative paths alone; `clean` treats them like any other owned link. Dry run lists root actions as `root link <dst> -> <src>` / `root fold <dst> -> <src>` and changes nothing.
 - Applying root-mapped actions needs write access the invoking user usually lacks. rustow probes `elevate_cmd` first, then `sudo`, then `doas`, and runs **only** those actions through the helper — never the whole run. The nearest existing parent directory must be writable at plan time; a failure aborts before any filesystem change.
-- Interactively, rustow lists the elevated actions and asks `proceed with elevated steps? [y/n]`; `n` aborts the whole run. On a non-TTY it fails with a hint naming `--as-root`. `--as-root` (global flag, all subcommands) authorizes elevated steps non-interactively, and `--dry-run` wins over it: no prompt, no elevation, no changes. Running as EUID 0 prints a loud warning that root's config and home apply, then follows the same rules.
+- Interactively, rustow lists the elevated actions and asks `proceed with elevated steps? [y/n]`; `n` aborts the whole run. On a non-TTY it fails with a hint naming `--as-root`. `--as-root` (global flag, all subcommands) authorizes elevated steps non-interactively, and `--dry-run` wins over it: no prompt, no elevation, no changes. Running as EUID 0 prints a loud warning that root's config and home apply and requires `--as-root`; without it the run aborts before dispatch, TTY or no TTY.
 
 ## create workflow
 
