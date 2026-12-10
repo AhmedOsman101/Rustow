@@ -60,10 +60,11 @@ pub struct GlobalArgs {
   )]
   pub verbose: u8,
 
-  /// Authorize root-mapped steps without prompting, for scripts.
+  /// Confirm that running as root is intentional.
   ///
-  /// Example: `rustow link zsh --as-root`. Only the mapped system paths are
-  /// written through the configured helper; the rest of the run stays as your user.
+  /// Example: `sudo rustow link zsh --as-root`. Root runs are unusual — rustow
+  /// normally runs as your current user. Without this flag, elevated steps
+  /// prompt on a TTY and abort when there is no TTY.
   #[arg(long, global = true, help_heading = "Global Options")]
   pub as_root: bool,
 
