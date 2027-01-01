@@ -779,6 +779,17 @@ pub fn resolve(cli: &CliOverrides) -> Result<ResolvedConfig> {
       source.display()
     )));
   }
+  // A target nested inside source would put link destinations inside the
+  // package tree itself (and make the linker walk its own output). The
+  // reverse (source inside target, e.g. ~/dotfiles under ~) is the normal
+  // layout and stays allowed.
+  if target.starts_with(&source) {
+    return Err(Error::Message(format!(
+      "target {} is inside source {}; refusing to link into the package tree",
+      target.display(),
+      source.display()
+    )));
+  }
   Ok(ResolvedConfig {
     cfg,
     source,

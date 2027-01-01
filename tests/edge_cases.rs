@@ -209,6 +209,49 @@ fn source_equal_target_is_refused() {
   assert!(!r.source.join("zsh/.zshrc").is_symlink());
 }
 
+// ---------- target inside source --------------------------------------------
+
+#[test]
+fn target_inside_source_is_refused() {
+  let r = rig();
+  make_pkg(&r.source, "zsh", &[".zshrc"]);
+  let nested_target = r.source.join("nested-target");
+  fs::create_dir_all(&nested_target).unwrap();
+  let mut cmd = r.cmd();
+  cmd.env_remove("DOTFILES_DIR").env_remove("DOTFILES_TARGET");
+  cmd.args([
+    "--dir",
+    r.source.to_str().unwrap(),
+    "--target",
+    nested_target.to_str().unwrap(),
+    "link",
+    "zsh",
+  ]);
+  cmd.assert().failure().stderr(contains("inside source"));
+  assert!(!nested_target.join(".zshrc").exists());
+}
+
+#[test]
+fn source_inside_target_is_allowed() {
+  let tmp = tempfile::tempdir().unwrap();
+  let target = tmp.path().join("home");
+  let source = target.join("dotfiles/Configs");
+  let xdg = tmp.path().join("xdg");
+  fs::create_dir_all(&source).unwrap();
+  fs::create_dir_all(&xdg).unwrap();
+  make_pkg(&source, "zsh", &[".zshrc"]);
+  let mut cmd = Command::cargo_bin("rustow").unwrap();
+  cmd
+    .env("XDG_CONFIG_HOME", &xdg)
+    .env("XDG_CACHE_HOME", &xdg)
+    .env("DOTFILES_DIR", &source)
+    .env("DOTFILES_TARGET", &target)
+    .env("NO_COLOR", "1")
+    .args(["link", "zsh"]);
+  cmd.assert().success();
+  assert!(target.join(".zshrc").is_symlink());
+}
+
 // ---------- clean -----------------------------------------------------------
 
 #[test]

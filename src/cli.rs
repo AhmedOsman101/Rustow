@@ -1,6 +1,6 @@
 //! clap definitions and dispatch.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -284,6 +284,18 @@ pub(crate) fn prepare_elevation_for_plans(
   if dry_run || root_dsts.is_empty() {
     return Ok(None);
   }
+  let descriptions = root_action_descriptions(plans);
+  Ok(Some(prepare_elevation(
+    descriptions,
+    root_dsts,
+    configured,
+    as_root,
+  )?))
+}
+
+/// Human-readable lines for every elevated action and root conflict a set of
+/// plans carries.
+fn root_action_descriptions(plans: &[link::Plan]) -> Vec<String> {
   let mut descriptions = Vec::new();
   for plan in plans {
     for action in &plan.actions {
@@ -300,12 +312,7 @@ pub(crate) fn prepare_elevation_for_plans(
       }
     }
   }
-  Ok(Some(prepare_elevation(
-    descriptions,
-    root_dsts,
-    configured,
-    as_root,
-  )?))
+  descriptions
 }
 
 struct App<'a> {
@@ -363,10 +370,21 @@ impl<'a> App<'a> {
     }
   }
 
-  fn link_pkgs(&self, pkgs: &[String]) -> Result<i32> {
+  /// True when conflict resolution will ask the user interactively; those
+  /// decisions must be taken before anything is unlinked.
+  fn uses_interactive_prompt(&self) -> bool {
+    use crate::config::ConflictPolicy;
+    use std::io::IsTerminal;
+    !self.globals.force
+      && !self.globals.adopt
+      && matches!(self.resolved.cfg.on_conflict, ConflictPolicy::Prompt)
+      && std::io::stdin().is_terminal()
+  }
+
+  fn plan_link(&self, pkgs: &[String]) -> Result<Vec<link::Plan>> {
     let ignore = self.ignore()?;
     let roots = root_mappings(&self.resolved.cfg);
-    let plans = link::plan_link_all_with_roots(
+    link::plan_link_all_with_roots(
       &LinkInput {
         source: self.source(),
         target: self.target(),
@@ -376,7 +394,11 @@ impl<'a> App<'a> {
         ignore: &ignore,
       },
       &roots,
-    )?;
+    )
+  }
+
+  fn link_pkgs(&self, pkgs: &[String]) -> Result<i32> {
+    let plans = self.plan_link(pkgs)?;
 
     // Root-mapped actions are authorized + preflighted before anything is
     // applied. Dry run never prompts and never elevates (dry-run wins, even
@@ -389,16 +411,25 @@ impl<'a> App<'a> {
     )?;
 
     let mut resolver = self.make_resolver();
+    self.apply_link_plans(&plans, resolver.as_mut(), elevation.as_ref())
+  }
+
+  fn apply_link_plans(
+    &self,
+    plans: &[link::Plan],
+    resolver: &mut dyn ConflictResolver,
+    elevation: Option<&Elevation>,
+  ) -> Result<i32> {
     match link::apply_plans_with_elevation(
-      &plans,
+      plans,
       self.source(),
-      resolver.as_mut(),
+      resolver,
       self.globals.dry_run,
-      elevation.as_ref(),
+      elevation,
     ) {
       Ok(out) => {
         if self.resolved.cfg.verbose || self.globals.verbose > 0 {
-          for plan in &plans {
+          for plan in plans {
             for action in &plan.actions {
               println!("{}", render_action(action));
             }
@@ -455,12 +486,73 @@ impl<'a> App<'a> {
     Ok(out)
   }
 
-  fn unlink_pkgs(&self, pkgs: &[String]) -> Result<i32> {
+  fn plan_unlink_step(&self, pkgs: &[String]) -> Result<(Ignore, link::UnlinkPlan, Vec<PathBuf>)> {
     let ignore = self.ignore()?;
     let roots = root_mappings(&self.resolved.cfg);
     let plan =
       link::plan_unlink_with_roots(self.source(), self.target(), pkgs, &ignore, false, &roots)?;
     let root_links = self.root_unlink_dests(pkgs)?;
+    Ok((ignore, plan, root_links))
+  }
+
+  fn apply_unlink_plan(
+    &self,
+    ignore: &Ignore,
+    plan: &link::UnlinkPlan,
+    root_links: &[PathBuf],
+    elevation: Option<&Elevation>,
+  ) -> Result<i32> {
+    let n = link::apply_unlink(
+      plan,
+      self.target(),
+      self.source(),
+      ignore,
+      self.globals.dry_run,
+    )?;
+    // A dry run reports the root links it would remove but never elevates.
+    let root_removed = if self.globals.dry_run {
+      root_links.len()
+    } else {
+      let mut count = 0usize;
+      if let Some(elev) = elevation {
+        for dst in root_links {
+          elev.remove(dst)?;
+          count += 1;
+        }
+      }
+      count
+    };
+    let verb = if self.globals.dry_run {
+      "would unlink"
+    } else {
+      "unlinked"
+    };
+    if self.resolved.cfg.verbose || self.globals.verbose > 0 {
+      for action in &plan.actions {
+        let link::UnlinkAction::Unlink { dst } = action;
+        println!("unlink {}", dst.display());
+      }
+      for dst in root_links {
+        println!("{verb} {}", dst.display());
+      }
+    }
+    println!(
+      "{verb} {} link(s){}",
+      n + root_removed,
+      if plan.foreign_skipped.is_empty() {
+        String::new()
+      } else {
+        format!(
+          ", {} foreign entr(ies) left alone",
+          plan.foreign_skipped.len()
+        )
+      }
+    );
+    Ok(0)
+  }
+
+  fn unlink_pkgs(&self, pkgs: &[String]) -> Result<i32> {
+    let (ignore, plan, root_links) = self.plan_unlink_step(pkgs)?;
 
     // Same authorization/preflight as linking, before any mutation.
     let elevation = if self.globals.dry_run || root_links.is_empty() {
@@ -479,53 +571,96 @@ impl<'a> App<'a> {
       )?)
     };
 
-    let n = link::apply_unlink(
-      &plan,
-      self.target(),
-      self.source(),
-      &ignore,
-      self.globals.dry_run,
-    )?;
-    // A dry run reports the root links it would remove but never elevates.
-    let root_removed = if self.globals.dry_run {
-      root_links.len()
-    } else {
-      let mut count = 0usize;
-      if let Some(elev) = &elevation {
-        for dst in &root_links {
-          elev.remove(dst)?;
-          count += 1;
+    self.apply_unlink_plan(&ignore, &plan, &root_links, elevation.as_ref())
+  }
+
+  /// Ask the interactive conflict prompt BEFORE `relink` unlinks anything.
+  /// Returns the chosen outcome per conflict destination; any "abort" leaves
+  /// the tree untouched.
+  fn resolve_conflicts_before_unlink(
+    &self,
+    plans: &[link::Plan],
+  ) -> Result<HashMap<PathBuf, PromptOutcome>> {
+    let mut resolver = self.make_resolver();
+    let mut outcomes = Vec::new();
+    // Several conflict reasons can name the same destination in one run
+    // (wrong package + cross-package claim); ask once per destination.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for plan in plans {
+      for conflict in &plan.conflicts {
+        if !seen.insert(conflict.dst.clone()) {
+          continue;
         }
-      }
-      count
-    };
-    let verb = if self.globals.dry_run {
-      "would unlink"
-    } else {
-      "unlinked"
-    };
-    if self.resolved.cfg.verbose || self.globals.verbose > 0 {
-      for action in &plan.actions {
-        let link::UnlinkAction::Unlink { dst } = action;
-        println!("unlink {}", dst.display());
-      }
-      for dst in &root_links {
-        println!("{verb} {}", dst.display());
+        outcomes.push((conflict.clone(), resolver.resolve(conflict)?));
       }
     }
-    println!(
-      "{verb} {} link(s){}",
-      n + root_removed,
-      if plan.foreign_skipped.is_empty() {
-        String::new()
-      } else {
-        format!(
-          ", {} foreign entr(ies) left alone",
-          plan.foreign_skipped.len()
-        )
-      }
-    );
-    Ok(0)
+    if outcomes
+      .iter()
+      .any(|(_, outcome)| *outcome == PromptOutcome::Abort)
+    {
+      return Err(Error::Conflicts(link::render_conflict_report(&outcomes)));
+    }
+    Ok(outcomes.into_iter().map(|(c, o)| (c.dst, o)).collect())
+  }
+
+  /// Authorize elevated steps for both the pre-unlink link plans and the
+  /// root-mapped links that the unlink will remove, before anything mutates.
+  fn prepare_relink_elevation(
+    &self,
+    plans: &[link::Plan],
+    root_links: &[PathBuf],
+  ) -> Result<Option<Elevation>> {
+    let mut dsts: HashSet<PathBuf> = plans
+      .iter()
+      .flat_map(|p| p.root_dsts.iter().cloned())
+      .collect();
+    if dsts.is_empty() && root_links.is_empty() {
+      return Ok(None);
+    }
+    dsts.extend(root_links.iter().cloned());
+    let mut descriptions = root_action_descriptions(plans);
+    for dst in root_links {
+      descriptions.push(format!("unlink {}", dst.display()));
+    }
+    Ok(Some(prepare_elevation(
+      descriptions,
+      dsts,
+      self.resolved.cfg.elevate_cmd.as_deref(),
+      self.globals.as_root,
+    )?))
+  }
+
+  /// Restow: resolve decisions and authorize elevation first, then unlink,
+  /// then link. An interactive abort therefore happens while the tree is
+  /// still intact.
+  fn relink_pkgs(&self, pkgs: &[String]) -> Result<i32> {
+    if self.globals.dry_run {
+      let _ = self.unlink_pkgs(pkgs)?;
+      return self.link_pkgs(pkgs);
+    }
+    let interactive = self.uses_interactive_prompt();
+    if !interactive {
+      self.check_link_conflicts(pkgs)?;
+    }
+    let pre_plans = self.plan_link(pkgs)?;
+    let decisions = if interactive {
+      Some(self.resolve_conflicts_before_unlink(&pre_plans)?)
+    } else {
+      None
+    };
+    let (ignore, plan, root_links) = self.plan_unlink_step(pkgs)?;
+    let elevation = self.prepare_relink_elevation(&pre_plans, &root_links)?;
+    self.apply_unlink_plan(&ignore, &plan, &root_links, elevation.as_ref())?;
+    // Re-plan against the post-unlink tree so actions match what is really
+    // on disk; replay the decisions made before the unlink.
+    let plans = self.plan_link(pkgs)?;
+    if let Some(decisions) = decisions {
+      let mut resolver = ReplayResolver { decisions };
+      self.apply_link_plans(&plans, &mut resolver, elevation.as_ref())
+    } else {
+      let mut resolver = self.make_resolver();
+      self.apply_link_plans(&plans, resolver.as_mut(), elevation.as_ref())
+    }
   }
 
   /// Detect an unresolvable link-phase conflict before `relink` unlinks
@@ -674,6 +809,24 @@ impl ConflictResolver for PromptResolver {
         _ => PromptOutcome::Abort,
       })
     }
+  }
+}
+
+/// Replays conflict decisions made before an unlink. A conflict that was not
+/// seen then (the tree changed) aborts instead of prompting late.
+struct ReplayResolver {
+  decisions: HashMap<PathBuf, PromptOutcome>,
+}
+
+impl ConflictResolver for ReplayResolver {
+  fn resolve(&mut self, conflict: &link::Conflict) -> Result<PromptOutcome> {
+    Ok(
+      self
+        .decisions
+        .get(&conflict.dst)
+        .copied()
+        .unwrap_or(PromptOutcome::Abort),
+    )
   }
 }
 
@@ -885,15 +1038,7 @@ pub fn run(cli: Cli) -> Result<i32> {
     }
     Commands::Relink { pkgs } => {
       let app = App::new(&cli.global)?;
-      // Detect a fatal link-phase conflict before the unlink (F2), leaving
-      // the current links intact. Resolving policies and TTY prompts defer to
-      // the single real resolution in `link_pkgs`; a dry run changes nothing.
-      if !cli.global.dry_run {
-        app.check_link_conflicts(&pkgs)?;
-      }
-      // unlink first (never conflicts), then link
-      let _ = app.unlink_pkgs(&pkgs)?;
-      app.link_pkgs(&pkgs)
+      app.relink_pkgs(&pkgs)
     }
     Commands::Create {
       app,

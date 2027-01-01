@@ -58,12 +58,14 @@ rustow reset             # remove all links
 | `unlink <pkg>...` (alias `remove`, `rm`)             | Unlink packages                                                                                                                                                                                                                               |
 | `reset`                                              | Unlink all packages                                                                                                                                                                                                                           |
 | `relink <pkg>...`                                    | Unlink then re-link (restow)                                                                                                                                                                                                                  |
-| `status [pkg...]`                                    | Table of `Package / Status / Notes`; `-s` summary only; `--json` machine-readable; `--state <linked\|partial\|unlinked\|conflict>`to filter (repeatable; applies to`--json`too);`-v`per-issue text detail (capped per package);`-vv` uncapped | `create <app>` (alias `add`) | Create a package, optionally adopting an existing target path |
+| `status [pkg...]`                                    | Table of `Package / Status / Notes`; `-s` summary only; `--json` machine-readable; `--state <linked\|partial\|unlinked\|conflict>` to filter (repeatable; applies to `--json` too); `-v` per-issue text detail (capped per package); `-vv` uncapped |
+| `clean`                                              | Delete broken rustow-owned symlinks (never descends into `source`; honors `ignore`; cleans broken root-mapped links through elevation)                                                                                                       |
+| `create <app>` (alias `add`)                         | Create a package, optionally adopting an existing target path                                                                                                                                                                                 |
 | `config default`                                     | Print the annotated default config                                                                                                                                                                                                            |
-| `config init`                                        | Write the default config (use `--prefill` was not added; run interactively via the provenance prompt for a pre-filled one)                                                                                                                    |
-| `config migrate [--yes] [--dry-run] [--stowrc PATH]` | Adopt stowrc values into `config.toml` without deleting the stowrc                                                                                                                                                                            |
+| `config init [--force] [--yes] [--path PATH]`        | Write the default config (refuses to overwrite without `--force`; offers inline stowrc adoption, `--yes` adopts without asking; `--path` writes elsewhere)                                                                                    |
+| `config migrate [--yes] [--dry-run] [--stowrc PATH]` | Adopt stowrc values into `config.toml` without deleting the stowrc (`--stowrc` is accepted but hidden from help)                                                                                                                              |
 
-Global flags: `-n|--dry-run`, `-f|--force`, `--adopt`, `-v|--verbose`, `--dir`, `--target`, `--as-root` (acknowledge an intentional root run; as a normal user it also skips the prompt for root-mapped steps).
+Global flags: `-n|--dry-run`, `-f|--force`, `--adopt`, `-v|--verbose`, `--dir`, `--target`, `--as-root` (acknowledge an intentional root run; as a normal user it also skips the prompt for root-mapped steps), `--no-stowrc`.
 
 `unlink` requires at least one package argument; `reset` does everything at once. `relink` takes packages explicitly — there is no `relink` with no arguments (use `reset && sync`).
 
@@ -135,6 +137,7 @@ rustow create mytool --source /path/to/files --path .config/mytool
 - Package already exists -> merge the source into it (or, with no source to move, offer to link it). Nothing is ever clobbered without `-f`.
 - `-i` prompts before linking (default: link without asking). `-v` shows the move in detail.
 - Package gets **only** what you give it — `create vim` does not scaffold `.config/<app>` for empty packages.
+- `-f/--force` overwrites colliding destination files during the move and removes a symlink source; `--empty` and `--source` cannot be combined.
 
 ## Config
 
@@ -146,15 +149,20 @@ rustow create mytool --source /path/to/files --path .config/mytool
 | `target`                | `$HOME`                     | Link destination root                                                                                                                |
 | `verbose`               | `true`                      |                                                                                                                                      |
 | `fold`                  | `true`                      | Fold directories into single symlinks (`false` = GNU Stow's `--no-folding`)                                                          |
+| `fold_ignore`           | unset                       | Package names that never fold (per-package `fold = false`)                                                                           |
 | `ignore`                | GNU Stow 2.4.1 default list | Glob patterns matched against package-relative paths, added to the built-in list                                                     |
 | `diff_tool`             | unset                       | Command template for the merge diff tool, e.g. `"nvim -d {left} {right}"` or `"hx --new {left} {right}"`; wins over registry/$EDITOR |
 | `on_conflict`           | `prompt`                    | `prompt` / `abort` / `skip` / `overwrite` / `adopt` (`prompt` escalates to abort on non-TTY)                                         |
 | `elevate_cmd`           | unset (`sudo`, then `doas`) | Helper for root-mapped actions only, probed in that order when unset                                                                 |
+| `[package.<name>] includes` | unset                   | Biome-style per-package list layered over the global ignores: positive globs re-include, `!` globs hide again (ADR 0002)             |
 | `[package.<name>.root]` | unset                       | Map package-relative paths to absolute destinations outside `target` (see "Root targeting")                                          |
+| `$schema`               | schema URL in generated config | Editor hint only; ignored at runtime                                                                                              |
 
 Precedence: CLI flags -> env (`DOTFILES_DIR`, `DOTFILES_TARGET`) -> `config.toml` -> `~/.stowrc` (fallback only when no config file exists; `$VAR`/`~` expansion). `--no-stowrc` or `RUSTOW_NO_STOWRC=1` disables the `~/.stowrc` fallback completely.
 
 Without a config file you'll see a warning naming what's being used instead; on a TTY you can create one pre-filled from the values in use, or silence the notice permanently (`[s]ilence`). `~/.stowrc` is supported for the transition away from GNU Stow.
+
+Path containment: `source == target` and a `target` nested inside `source` are refused; a `source` inside `target` (e.g. `~/dotfiles` under `~`) is the normal layout and is allowed.
 
 ### Migrating from GNU Stow
 

@@ -25,13 +25,14 @@ rustow targets Unix-like systems. On Windows it is supported only under Git Bash
 | `unlink <pkg>...` (aliases: `remove`, `rm`) | Unlink packages. Args required; no-args is failure.                                                                                                                                                                                                                                                                           |
 | `reset`                                     | Unlink all packages.                                                                                                                                                                                                                                                                                                          |
 | `relink <pkg>...`                           | Unlink then link (restow). No-args is failure. Relink-all = `reset && sync`.                                                                                                                                                                                                                                                  |
-| `status [pkg...]`                           | Per-package table; filters by name. `-s\|--short` prints only the summary line; `--json` machine-readable output. `-v` prints per-issue text detail (20 issues per package max); `-vv` prints everything. Exit 0 iff all inspected packages are fully linked and conflict-free, else 1. `-s` and `-v` are mutually exclusive. |
+| `status [pkg...]`                           | Per-package table; filters by name. `-s\|--short` prints only the summary line; `--json` machine-readable output; `--state <linked\|partial\|unlinked\|conflict>` is repeatable and filters the shown packages (it also applies to `--json`). `-v` prints per-issue text detail (20 issues per package max); `-vv` prints everything. Exit 0 iff all inspected packages are fully linked and conflict-free, else 1. `-s` and `-v` are mutually exclusive. When nothing is shown and `--json` is not set, one plain line replaces the table: `no packages found in <source>`, or `no packages match --state <names>` when a filter removed every package. |
+| `clean`                                     | Delete broken rustow-owned symlinks (the `stow -c` equivalent). Walks `target` for dangling symlinks resolving into `source`; never descends into `source`, anything below it, or the ancestor dirs leading to it when `source` is nested under `target`. Skips links whose package-relative path is ignored. Foreign and live links are left alone. Broken root-mapped links are planned for elevated removal through the same authorize/preflight gate as unlink. Honors `--dry-run` and `-v`; has no flags of its own. Exit 0. |
 | `create <app>` (alias: `add`)               | See "create workflow" below.                                                                                                                                                                                                                                                                                                  |
 | `config default`                            | Print the annotated default config to stdout.                                                                                                                                                                                                                                                                                 |
-| `config init`                               | Write the default config to `$XDG_CONFIG_HOME/rustow/config.toml` (default `~/.config/rustow/config.toml`). Can pre-fill from an existing `.stowrc`/env when run interactively via the provenance prompt.                                                                                                                     |
-| `config migrate [--yes] [--dry-run] [--stowrc PATH]` | Adopt `~/.stowrc` values into `config.toml` without deleting the stowrc (ADR 0004); `--yes` skips the prompt, the global `--dry-run` previews, `--stowrc PATH` reads a custom stowrc.                                                                                                                  |
+| `config init [--force] [--yes] [--path PATH]` | Write the default config to `$XDG_CONFIG_HOME/rustow/config.toml` (default `~/.config/rustow/config.toml`), or to `--path PATH`. Refuses to overwrite an existing file unless `--force`. When `~/.stowrc` exists and stowrc is not disabled (`--no-stowrc` / `RUSTOW_NO_STOWRC`), prints the adoption diff and asks `[a]dopt / [k]eep defaults`; `--yes` adopts non-interactively. With `--force`, adoption plans against an empty destination so old config keys do not suppress stowrc values. Adopted values are merged into the annotated default. The stowrc is left untouched and a note says so. `config init` does not pre-fill from env vars; the provenance prompt's `[c]reate` choice (on other commands) writes a config pre-filled from the values in use. |
+| `config migrate [--yes] [--dry-run] [--stowrc PATH]` | Adopt `~/.stowrc` values into `config.toml` without deleting the stowrc (ADR 0004); existing config values win, only unset gaps are adopted. `--yes` skips the `[a]dopt / [s]kip` prompt, the global `--dry-run` previews and writes nothing, `--stowrc PATH` reads a custom stowrc (accepted but hidden from `--help`). Validation: malformed lines and missing option values are fatal with line numbers; unsupported options warn; an adopted `source` must be an existing directory; a `target` that exists but is not a directory is an error; a missing `target` is adopted with a warning. |
 
-Global flags: `-n|--dry-run`, `-f|--force`, `--adopt`, `-v|--verbose`, `--as-root` (acknowledge an intentional root run; for normal users it also skips the prompt for elevated root-mapped steps; ADR 0001).
+Global flags: `-n|--dry-run`, `-f|--force`, `--adopt`, `-v|--verbose`, `--as-root` (acknowledge an intentional root run; for normal users it also skips the prompt for elevated root-mapped steps; ADR 0001), `--no-stowrc`, `--dir DIR` (source override), `--target DIR` (target override).
 
 ## Link semantics
 
@@ -85,8 +86,11 @@ Table with columns `Package | Status | Notes`:
 | `ignore`      | list of glob              | GNU Stow 2.4.1's default ignore list                   | Added on top of the built-in list; matched against package-relative paths. The complete built-in default is present as the default value in the printed/initialized config. |
 | `diff_tool`   | string (command template) | unset                                                  | `{left}` / `{right}` placeholders, shlex-parsed. **Wins** over the registry and `$EDITOR`.                                                                                  |
 | `on_conflict` | string                    | `prompt`                                               | `prompt` (TTY) / `abort` / `skip` / `overwrite` / `adopt`. `prompt` escalates to `abort` when not a TTY.                                                                    |
+| `fold_ignore` | list of string            | empty                                                  | Package names that never fold (per-package `fold = false`).                                                                                                                 |
 | `elevate_cmd` | string (command)          | unset (probe `sudo`, then `doas`)                      | Helper used for root-mapped actions only; an explicit bad value is an error, never a silent fallback (ADR 0001).                                                             |
+| `[package.<name>] includes` | list of glob | unset                                     | Biome-style per-package list layered over the global ignores (ADR 0002); see "Ignore handling".                                                                            |
 | `[package.<name>.root]` | table of string → string | unset                                        | Package-relative source path → absolute destination; see "Root targeting".                                                                                                    |
+| `$schema`     | string                    | schema URL in the generated config                   | Editor hint only; ignored at runtime.                                                                                                                                       |
 
 **Precedence**: CLI flags -> env vars (`DOTFILES_DIR`, `DOTFILES_TARGET`) -> `config.toml` -> `~/.stowrc` (fallback **only** when no config.toml exists; supports `$VAR`/`${VAR}` expansion and `--dir`/`--target`/`--verbose`; `--ignore` not supported from stowrc). The stowrc fallback can be disabled entirely with `--no-stowrc` or `RUSTOW_NO_STOWRC=1` (then running with no config and no env vars fails with the source-not-set guidance, as if no stowrc existed).
 
@@ -95,11 +99,14 @@ Table with columns `Package | Status | Notes`:
 - TTY: warning naming what's used instead (`~/.stowrc` fallback, or env vars) + prompt: `[c]reate config.toml now (pre-filled from current values) / [k]eep fallback for this run / [s]ilence permanently / [a]bort?`
 - Non-TTY: stderr warning; proceed.
 - Config exists -> completely silent.
+- Any CLI override (`--dir` or `--target`) sets provenance to CLI and suppresses the notice, even when no config file exists.
 - `[s]ilence permanently` writes a stamp file under `$XDG_CACHE_HOME/rustow/` (or `~/.cache/rustow/`); suppresses the prompt until a `config.toml` exists.
 
 **Default config & schema**: `config default` prints the annotated default (including the complete stow default ignore list as its `ignore` value). `schema.json` is auto-generated at the repo root from the config struct (schemars); regenerated via mask task, checked in.
 
 **Env vars**: `DOTFILES_DIR` (source), `DOTFILES_TARGET` (target).
+
+**Path containment**: `source == target` is refused, and a `target` nested inside `source` is refused (the message says "inside source"). A `source` inside `target` (e.g. `~/dotfiles` under `~`) is the normal layout and stays allowed.
 
 ## Root targeting (ADR 0001)
 
@@ -116,7 +123,7 @@ Some paths belong at absolute locations outside `target`. A package opts in via 
 - Root-mapped paths are withheld from the ordinary walk: they never fold, never refold, and are excluded from the package's fold/link/unlink decisions. Their absolute destinations still go through the normal two-phase conflict detection.
 - `status` counts these links in the package's row with a `root` note. `unlink` removes exactly the mapped links at their absolute destinations, leaving user-home links at the same relative paths alone; `clean` treats them like any other owned link. Dry run lists root actions as `root link <dst> -> <src>` / `root fold <dst> -> <src>` and changes nothing.
 - Applying root-mapped actions needs write access the invoking user usually lacks. rustow probes `elevate_cmd` first, then `sudo`, then `doas`, and runs **only** those actions through the helper — never the whole run. The nearest existing parent directory must be writable at plan time; a failure aborts before any filesystem change.
-- Interactively, rustow lists the elevated actions and asks `proceed with elevated steps? [y/n]`; `n` aborts the whole run. On a non-TTY it fails with a hint naming `--as-root`. `--as-root` (global flag, all subcommands) authorizes elevated steps non-interactively, and `--dry-run` wins over it: no prompt, no elevation, no changes. Running as EUID 0 prints a loud warning that root's config and home apply and requires `--as-root`; without it the run aborts before dispatch, TTY or no TTY.
+- Interactively, rustow lists the elevated actions and asks `proceed with elevated steps? [y/n]`; `n` aborts the whole run. On a non-TTY it fails with a hint naming `--as-root`. `--as-root` (global flag, all subcommands) authorizes elevated steps non-interactively, and `--dry-run` wins over it: no prompt, no elevation, no changes. Running as EUID 0 requires `--as-root`; without it the run aborts before dispatch (all subcommands, TTY or no TTY) with an error naming `--as-root`. When elevated steps are actually authorized while running as root, rustow prints a loud warning that root's config and home apply.
 
 ## create workflow
 
@@ -126,6 +133,8 @@ Some paths belong at absolute locations outside `target`. A package opts in via 
 - **New package, no source found** (nothing at `target/<relpath>`): prompt — `[e]mpty package` (create only `<source>/<app>`, completely empty, and stop) / supply a source path to move in / abort.
 - **Source exists** at `target/<relpath>`: show the source -> destination mapping (with `--verbose`: full file list + sizes), confirm, move it into the package, then link. Uses Rust prompts (dialoguer-style), no gum.
 - **Package dir already exists**: never clobber; report what's there; offer to link it or abort.
+- `-f|--force`: overwrite colliding package destination files during the move, and remove a symlink source that would otherwise block the move. Without it those cases refuse with a message naming `--force`.
+- `--empty` and `--source` are mutually exclusive (error if both are given).
 - After moving, link the package by default; `-i|--interactive` asks before linking.
 - Non-interactive: requires `--empty` or `--source <path>` (for the move path), plus `--yes` to skip confirmations; `--path` for custom layouts; `--verbose` for the file list.
 - Layout example: `create vim` -> `<source>/vim/.config/vim/...`; `create zsh --path .zshrc` -> `<source>/zsh/.zshrc`.
@@ -134,6 +143,8 @@ Some paths belong at absolute locations outside `target`. A package opts in via 
 
 - Built-in **GNU Stow 2.4.1 default ignore list** (from `references/stow/default-ignore-list`), segment-match for slashless regexps, path-match for slashed ones — exact strings copied into the implementation.
 - Plus user `ignore` globs in `config.toml` (globset; matched against package-relative paths).
+- Per-package `[package.<name>] includes` layers on top for that package only (ADR 0002): positive globs re-include paths the global list hid, `!`-prefixed globs hide them again; entries apply in order and the last match wins. Hidden paths are not linked and block folding of the containing subtree, exactly like global ignores. Malformed globs are a config error.
+- `fold_ignore` names packages that never fold; it is separate from `includes`.
 - Nothing else is ignored. Runtime junk (e.g. `pi` sessions, `vscode` globalStorage) is the user's responsibility — either don't stow those packages or use `ignore`.
 
 ## Diff tools (merge flow)
@@ -167,7 +178,7 @@ Merge UX (real-file conflict, user picks `m`): message explaining they should ed
 
 ## Config key -> flag mapping (useful defaults promoted)
 
-`verbose`/`fold`/`ignore`/`target`/`source`/`diff_tool`/`on_conflict` — that is the complete key list; no other flags are promoted.
+Config keys are the complete list in the "Config file" table above (`source`, `target`, `verbose`, `fold`, `fold_ignore`, `ignore`, `diff_tool`, `on_conflict`, `elevate_cmd`, per-package `includes` and `root`, plus the runtime-ignored `$schema` hint). They are configured in `config.toml`; the only CLI overrides are the global `--dir`, `--target`, `--force`, `--adopt` and `--dry-run` flags. No config key has a dedicated flag.
 
 ## Exit codes
 
@@ -190,8 +201,9 @@ Single crate, lib + thin bin:
 - `src/cli.rs` — clap types
 - `src/config.rs` — config model, precedence, stowrc fallback, provenance prompt
 - `src/ignore.rs` — built-in stow list + glob user ignores
-- `src/link.rs` — plan/apply for link (fold/unfold/conflicts), unlink (+refold), relink
-- `src/status.rs` — status computation/render (table, short, json)
+- `src/link.rs` — plan/apply for link (fold/unfold/conflicts), unlink (+refold), clean, relink
+- `src/status.rs` — status computation/render (table, short, json, verbose, `--state` filter)
+- `src/platform.rs` — cross-platform symlink helper (Windows file/dir distinction); Unix-like systems are the target
 - `src/elevate.rs` — helper probe, plan-time preflight and elevated apply/removal for root-mapped actions (ADR 0001)
 - `src/create.rs` — create workflow
 - `src/diff.rs` — registry, selection, $EDITOR fallback, merge flow
