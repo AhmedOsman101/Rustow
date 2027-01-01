@@ -1098,7 +1098,11 @@ pub fn apply_plans_with_elevation(
   let mut actions: Vec<Action> = Vec::new();
   let mut adopted: Vec<(PathBuf, PathBuf)> = Vec::new(); // (target, package_src)
   let mut overwritten: Vec<PathBuf> = Vec::new();
-  let mut skip_dsts: HashSet<PathBuf> = HashSet::new();
+  // Skipped destination -> the package sources that were skipped there.
+  // `None` means every action at that destination is suppressed; `Some(set)`
+  // suppresses only those package sources, so another package relinking at
+  // the same path (e.g. `relink alpha beta` choosing skip) keeps its link.
+  let mut skip_dsts: HashMap<PathBuf, Option<HashSet<PathBuf>>> = HashMap::new();
   let mut fixup_dsts: HashSet<PathBuf> = HashSet::new();
   // Root destinations whose existing target must be removed via elevation.
   let mut root_overwrites: HashSet<PathBuf> = HashSet::new();
@@ -1108,9 +1112,20 @@ pub fn apply_plans_with_elevation(
     let is_root = all_root_dsts.contains(&c.dst);
     let src = c.src.clone();
     match outcome {
-      PromptOutcome::Skip => {
-        skip_dsts.insert(c.dst.clone());
-      }
+      PromptOutcome::Skip => match skip_dsts.entry(c.dst.clone()) {
+        std::collections::hash_map::Entry::Vacant(v) => {
+          v.insert(src.clone().map(|s| HashSet::from([s])));
+        }
+        std::collections::hash_map::Entry::Occupied(mut o) => match (&src, o.get_mut()) {
+          (None, _) => {
+            o.insert(None);
+          }
+          (Some(s), Some(set)) => {
+            set.insert(s.clone());
+          }
+          (Some(_), None) => {}
+        },
+      },
       PromptOutcome::Overwrite | PromptOutcome::Merge => {
         overwritten.push(c.dst.clone());
         fixup_dsts.insert(c.dst.clone());
@@ -1150,18 +1165,32 @@ pub fn apply_plans_with_elevation(
   let mut suppressed = 0usize;
   for plan in plans {
     for a in &plan.actions {
-      match a {
-        Action::SkipIdempotent { .. } => {}
-        Action::Link { dst, .. }
-        | Action::Fold { dst, .. }
-        | Action::Repair { dst, .. }
-        | Action::RootLink { dst, .. }
-        | Action::RootFold { dst, .. }
-          if skip_dsts.contains(dst) || fixup_dsts.contains(dst) =>
-        {
-          suppressed += 1;
+      if matches!(a, Action::SkipIdempotent { .. }) {
+        continue;
+      }
+      let dst_src = match a {
+        Action::Link { src, dst } | Action::Repair { src, dst } | Action::RootLink { src, dst } => {
+          Some((dst, Some(src.as_path())))
         }
-        other => actions.push(other.clone()),
+        Action::Fold { src_dir, dst } | Action::RootFold { src_dir, dst } => {
+          Some((dst, Some(src_dir.as_path())))
+        }
+        _ => None,
+      };
+      match dst_src {
+        Some((dst, src)) => {
+          let skipped = match skip_dsts.get(dst) {
+            None => false,
+            Some(None) => true,
+            Some(Some(skip_srcs)) => src.is_some_and(|s| skip_srcs.contains(s)),
+          };
+          if skipped || fixup_dsts.contains(dst) {
+            suppressed += 1;
+          } else {
+            actions.push(a.clone());
+          }
+        }
+        None => actions.push(a.clone()),
       }
     }
   }
@@ -1194,7 +1223,7 @@ pub fn apply_plans_with_elevation(
         "cannot adopt {}: not a regular file — left in place",
         target.display()
       ));
-      skip_dsts.insert(target.clone());
+      skip_dsts.insert(target.clone(), None);
       drop_actions.insert(target.clone());
       continue;
     }
@@ -1219,7 +1248,7 @@ pub fn apply_plans_with_elevation(
         "refusing to overwrite real directory {} — left untouched",
         target.display()
       ));
-      skip_dsts.insert(target.clone());
+      skip_dsts.insert(target.clone(), None);
       drop_actions.insert(target.clone());
       continue;
     } else if target.exists() || target.is_symlink() {

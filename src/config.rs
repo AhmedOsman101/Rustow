@@ -779,6 +779,17 @@ pub fn resolve(cli: &CliOverrides) -> Result<ResolvedConfig> {
       source.display()
     )));
   }
+  // A target nested inside source would put link destinations inside the
+  // package tree itself (and make the linker walk its own output). The
+  // reverse (source inside target, e.g. ~/dotfiles under ~) is the normal
+  // layout and stays allowed.
+  if target.starts_with(&source) {
+    return Err(Error::Message(format!(
+      "target {} is inside source {}; refusing to link into the package tree",
+      target.display(),
+      source.display()
+    )));
+  }
   Ok(ResolvedConfig {
     cfg,
     source,
@@ -1118,6 +1129,9 @@ pub struct MigrateAddition {
   pub value: String,
   /// TOML literal written to the file (quoted string or boolean).
   pub toml: String,
+  /// True when the value comes from `DOTFILES_DIR`/`DOTFILES_TARGET` (env
+  /// pre-fill in `config init`), false when it comes from a stowrc.
+  pub from_env: bool,
 }
 
 /// A side-effect-free plan produced by [`migrate_stowrc`], reused by both
@@ -1125,13 +1139,17 @@ pub struct MigrateAddition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigratePlan {
   pub config_path: PathBuf,
-  pub stowrc_path: PathBuf,
+  /// Absent when the plan comes only from env pre-fill (`config init` with no
+  /// stowrc present).
+  pub stowrc_path: Option<PathBuf>,
   /// Only the gaps: keys the config does not already set.
   pub additions: Vec<MigrateAddition>,
   /// Unsupported stowrc options, reported but never fatal.
   pub warnings: Vec<String>,
   /// Whether the destination config file existed when the plan was built.
   pub config_existed: bool,
+  /// Where the additions come from: `stowrc`, `env`, or `env + stowrc`.
+  pub origin: &'static str,
 }
 
 impl MigratePlan {
@@ -1141,11 +1159,30 @@ impl MigratePlan {
 
   /// The adoption diff printed by `config migrate` (and `config init`).
   pub fn render_diff(&self) -> String {
-    let mut s = String::from("stowrc -> config.toml (only values config leaves unset):\n");
+    let mut s = format!(
+      "{} -> config.toml (only values config leaves unset):\n",
+      self.origin
+    );
     for a in &self.additions {
       s.push_str(&format!("  + {} = {}\n", a.key, a.value));
     }
     s
+  }
+
+  /// The env-sourced part of this plan (empty when no env vars were set).
+  pub fn env_part(&self) -> MigratePlan {
+    let mut part = self.clone();
+    part.additions.retain(|a| a.from_env);
+    part.origin = "env";
+    part
+  }
+
+  /// The stowrc-sourced part of this plan.
+  pub fn stowrc_part(&self) -> MigratePlan {
+    let mut part = self.clone();
+    part.additions.retain(|a| !a.from_env);
+    part.origin = "stowrc";
+    part
   }
 
   /// Write the adopted values into the config file, preserving everything
@@ -1215,10 +1252,10 @@ fn present_top_level_keys(text: &str) -> Result<std::collections::HashSet<String
 /// The adopted stow `source` must already be a directory. A stowrc that parses
 /// but points at a moved/deleted stow dir must never become a config pointing
 /// at nothing (Review Focus #2).
-fn validate_migrate_source(path: &Path, key: &str) -> Result<()> {
+fn validate_migrate_source(path: &Path, origin: &str) -> Result<()> {
   if !path.is_dir() {
     return Err(Error::Config(format!(
-      "stowrc {key} path {} does not exist or is not a directory — refusing to write a config pointing at nothing",
+      "{origin} path {} does not exist or is not a directory — refusing to write a config pointing at nothing",
       path.display()
     )));
   }
@@ -1228,16 +1265,16 @@ fn validate_migrate_source(path: &Path, key: &str) -> Result<()> {
 /// The adopted `target` need not exist yet — rustow creates a missing target
 /// root on link. It is only an error when the path exists but is not a
 /// directory; a missing target is reported as a warning instead.
-fn validate_migrate_target(path: &Path, warnings: &mut Vec<String>) -> Result<()> {
+fn validate_migrate_target(path: &Path, origin: &str, warnings: &mut Vec<String>) -> Result<()> {
   if path.exists() && !path.is_dir() {
     return Err(Error::Config(format!(
-      "stowrc target path {} exists but is not a directory — refusing to write a config pointing at a file",
+      "{origin} path {} exists but is not a directory — refusing to write a config pointing at a file",
       path.display()
     )));
   }
   if !path.exists() {
     warnings.push(format!(
-      "stowrc target {} does not exist yet — rustow will create it on link",
+      "{origin} {} does not exist yet — rustow will create it on link",
       path.display()
     ));
   }
@@ -1285,7 +1322,7 @@ fn merge_top_level_keys(original: &str, lines: &[String]) -> String {
 /// function never writes anything — callers print [`MigratePlan::render_diff`]
 /// and, if the user agrees, [`MigratePlan::apply`].
 pub fn migrate_stowrc(config_path: &Path, stowrc_path: &Path) -> Result<MigratePlan> {
-  migrate_stowrc_inner(config_path, stowrc_path, false)
+  migrate_stowrc_inner(config_path, Some(stowrc_path), false, None, None)
 }
 
 /// Build a plan as if `config_path` did not exist yet.
@@ -1295,18 +1332,62 @@ pub fn migrate_stowrc(config_path: &Path, stowrc_path: &Path) -> Result<MigrateP
 /// validation and rendering with [`migrate_stowrc`]; nothing is written here
 /// and the stowrc is never modified.
 pub fn migrate_stowrc_for_fresh(config_path: &Path, stowrc_path: &Path) -> Result<MigratePlan> {
-  migrate_stowrc_inner(config_path, stowrc_path, true)
+  migrate_stowrc_inner(config_path, Some(stowrc_path), true, None, None)
+}
+
+/// Build the pre-fill plan for `config init`: environment values
+/// (`DOTFILES_DIR`, `DOTFILES_TARGET`) always take part and win over stowrc
+/// for the same key; an optional stowrc supplies the remaining gaps. Nothing
+/// is written here and the stowrc is never modified.
+///
+/// With `replace_existing` (used for `config init --force`), the plan is built
+/// as if the destination config did not exist yet.
+pub fn init_prefill_plan(
+  config_path: &Path,
+  stowrc_path: Option<&Path>,
+  replace_existing: bool,
+) -> Result<MigratePlan> {
+  let env_source = env_prefill_path(ENV_DIR);
+  let env_target = env_prefill_path(ENV_TARGET);
+  migrate_stowrc_inner(
+    config_path,
+    stowrc_path,
+    replace_existing,
+    env_source,
+    env_target,
+  )
+}
+
+/// Read an environment pre-fill path, expanding `~` and `$VAR` the same way
+/// the runtime resolver does. Empty values count as unset.
+fn env_prefill_path(var: &str) -> Option<PathBuf> {
+  std::env::var_os(var)
+    .filter(|v| !v.is_empty())
+    .map(|v| PathBuf::from(expand_tilde_and_vars(&v.to_string_lossy())))
 }
 
 fn migrate_stowrc_inner(
   config_path: &Path,
-  stowrc_path: &Path,
+  stowrc_path: Option<&Path>,
   ignore_existing: bool,
+  env_source: Option<PathBuf>,
+  env_target: Option<PathBuf>,
 ) -> Result<MigratePlan> {
-  let contents = fs::read_to_string(stowrc_path).map_err(Error::io(stowrc_path))?;
-  let parsed = parse_stowrc(&contents)?;
-  // Malformed values are fatal only here; the runtime fallback still warns.
-  let mut warnings = promote_malformed_stowrc_warnings(stowrc_path, &parsed.warnings)?;
+  let (parsed, mut warnings) = if let Some(path) = stowrc_path {
+    let contents = fs::read_to_string(path).map_err(Error::io(path))?;
+    let parsed = parse_stowrc(&contents)?;
+    // Malformed values are fatal only here; the runtime fallback still warns.
+    let warnings = promote_malformed_stowrc_warnings(path, &parsed.warnings)?;
+    (parsed, warnings)
+  } else {
+    (Stowrc::default(), Vec::new())
+  };
+
+  let source_from_env = env_source.is_some();
+  let target_from_env = env_target.is_some();
+  let env_used = source_from_env || target_from_env;
+  let source = env_source.or(parsed.source);
+  let target = env_target.or(parsed.target);
 
   let (config_text, config_existed) = if !ignore_existing && config_path.exists() {
     (
@@ -1320,23 +1401,35 @@ fn migrate_stowrc_inner(
 
   let mut additions = Vec::new();
   if !present.contains("source")
-    && let Some(src) = &parsed.source
+    && let Some(src) = &source
   {
-    validate_migrate_source(src, "source")?;
+    let origin = if source_from_env {
+      ENV_DIR
+    } else {
+      "stowrc source"
+    };
+    validate_migrate_source(src, origin)?;
     additions.push(MigrateAddition {
       key: "source",
       value: src.to_string_lossy().into_owned(),
       toml: quote_toml_string(&src.to_string_lossy()),
+      from_env: source_from_env,
     });
   }
   if !present.contains("target")
-    && let Some(tgt) = &parsed.target
+    && let Some(tgt) = &target
   {
-    validate_migrate_target(tgt, &mut warnings)?;
+    let origin = if target_from_env {
+      ENV_TARGET
+    } else {
+      "stowrc target"
+    };
+    validate_migrate_target(tgt, origin, &mut warnings)?;
     additions.push(MigrateAddition {
       key: "target",
       value: tgt.to_string_lossy().into_owned(),
       toml: quote_toml_string(&tgt.to_string_lossy()),
+      from_env: target_from_env,
     });
   }
   if !present.contains("verbose")
@@ -1346,15 +1439,23 @@ fn migrate_stowrc_inner(
       key: "verbose",
       value: v.to_string(),
       toml: v.to_string(),
+      from_env: false,
     });
   }
 
+  let origin = match (env_used, stowrc_path.is_some()) {
+    (true, true) => "env + stowrc",
+    (true, false) => "env",
+    (false, _) => "stowrc",
+  };
+
   Ok(MigratePlan {
     config_path: config_path.to_path_buf(),
-    stowrc_path: stowrc_path.to_path_buf(),
+    stowrc_path: stowrc_path.map(Path::to_path_buf),
     additions,
     warnings,
     config_existed,
+    origin,
   })
 }
 

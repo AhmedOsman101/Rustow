@@ -237,16 +237,9 @@ fn pty_conflict_skip_leaves_file_in_place() {
   assert_eq!(fs::read_to_string(&dst).unwrap(), "user contents\n");
 }
 
-/// Documents a known pre-existing gap (Task 2 reviewer note): with
-/// `on_conflict = prompt` on a TTY, `relink` defers its conflict decision to
-/// the post-unlink prompt, so aborting there reports "nothing was changed"
-/// although the unlink already happened. Ignored because it asserts the
-/// CORRECT post-fix behaviour, not today's defect: links stay in place and
-/// the failure message is truthful. Run explicitly with `--ignored` to
-/// reproduce the gap (it fails until the bug is fixed).
-#[test]
-#[ignore = "known bug: relink unlinks before the abort prompt; restore links before resolving"]
-fn pty_relink_prompt_abort_keeps_links_and_reports_conflict() {
+/// Sets up alpha (.bashrc, .sharedrc) and beta (.bashrc), links alpha, and
+/// returns the rig with a config that prompts on conflicts.
+fn relink_rig() -> Rig {
   let r = rig();
   r.write_config();
   for (pkg, files) in [
@@ -259,7 +252,6 @@ fn pty_relink_prompt_abort_keeps_links_and_reports_conflict() {
       fs::write(dir.join(f), format!("contents of {f}")).unwrap();
     }
   }
-  // Link alpha non-interactively first (no conflicts in that plan).
   let setup = std::process::Command::new(assert_cmd::cargo::cargo_bin("rustow"))
     .args(["link", "alpha"])
     .env("HOME", &r.home)
@@ -272,6 +264,47 @@ fn pty_relink_prompt_abort_keeps_links_and_reports_conflict() {
     .unwrap();
   assert!(setup.status.success());
   assert!(r.target.join(".bashrc").is_symlink());
+  r
+}
+
+#[test]
+fn pty_relink_prompt_overwrite_relinks_with_winner() {
+  let r = relink_rig();
+  // First item of the conflict select is overwrite.
+  let (code, text) = r.run_pty(&["relink", "alpha", "beta"], 0);
+  assert_eq!(code, 0, "transcript: {text}");
+  assert_eq!(
+    fs::read_link(r.target.join(".bashrc")).unwrap(),
+    r.source.join("beta/.bashrc")
+  );
+  assert_eq!(
+    fs::read_link(r.target.join(".sharedrc")).unwrap(),
+    r.source.join("alpha/.sharedrc")
+  );
+}
+
+#[test]
+fn pty_relink_prompt_skip_keeps_first_package() {
+  let r = relink_rig();
+  // Second item of the conflict select is skip.
+  let (code, text) = r.run_pty(&["relink", "alpha", "beta"], 1);
+  assert_eq!(code, 0, "transcript: {text}");
+  assert_eq!(
+    fs::read_link(r.target.join(".bashrc")).unwrap(),
+    r.source.join("alpha/.bashrc")
+  );
+  assert_eq!(
+    fs::read_link(r.target.join(".sharedrc")).unwrap(),
+    r.source.join("alpha/.sharedrc")
+  );
+}
+
+/// With `on_conflict = prompt` on a TTY, `relink` asks about link conflicts
+/// before unlinking, so choosing "abort everything" leaves every link in
+/// place and the failure message is truthful.
+#[test]
+fn pty_relink_prompt_abort_keeps_links_and_reports_conflict() {
+  let r = relink_rig();
 
   // At the conflict select: Down, Down -> "abort everything" (no regular file
   // at the destination here, so the items are overwrite/skip/abort).
