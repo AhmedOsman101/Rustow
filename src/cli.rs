@@ -222,7 +222,7 @@ pub enum ConfigCommands {
     #[arg(long)]
     yes: bool,
     /// Read stowrc from a custom path instead of ~/.stowrc.
-    #[arg(long, value_name = "PATH", hide = true)]
+    #[arg(long, value_name = "PATH")]
     stowrc: Option<PathBuf>,
   },
 }
@@ -869,7 +869,13 @@ fn prompt_init_adopt() -> Result<bool> {
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
-  elevate::require_root_acknowledgement(elevate::euid_is_zero(), cli.global.as_root)?;
+  if let Err(e) = elevate::require_root_acknowledgement(elevate::euid_is_zero(), cli.global.as_root)
+  {
+    // Root runs abort with a warning and never ask interactively: only the
+    // explicit --as-root flag acknowledges them.
+    eprintln!("rustow: warning: {e}");
+    return Ok(1);
+  }
   match cli.command {
     Commands::Config(cmd) => match cmd {
       ConfigCommands::Default => {
@@ -882,31 +888,39 @@ pub fn run(cli: Cli) -> Result<i32> {
         // The automatic offer must honor both shipped kill-switches; an
         // explicit `config migrate` still reads a stowrc when asked.
         let stowrc_off = cli.global.no_stowrc || config::env_no_stowrc();
-        if !stowrc_off && stowrc_path.exists() {
-          // Same shared seam as `config migrate`. With --force the config is
-          // being replaced, so plan against an empty destination: an old
-          // file's keys must not suppress stowrc values we are about to write.
-          let plan = if force {
-            config::migrate_stowrc_for_fresh(&path, &stowrc_path)?
-          } else {
-            config::migrate_stowrc(&path, &stowrc_path)?
-          };
-          for w in &plan.warnings {
-            eprintln!("rustow: warning: {w}");
-          }
-          if !plan.is_empty() {
-            print!("{}", plan.render_diff());
-            if yes || prompt_init_adopt()? {
-              let written = config::write_default_with_adopted(&path, force, &plan)?;
-              println!("wrote {}", written.display());
+        let stowrc = (!stowrc_off && stowrc_path.exists()).then_some(stowrc_path.as_path());
+        // Env values (DOTFILES_DIR/DOTFILES_TARGET) are pre-filled into the
+        // new config; a stowrc supplies remaining gaps and is offered inline.
+        // With --force the config is replaced, so plan against an empty
+        // destination: old keys must not suppress the values being written.
+        let plan = config::init_prefill_plan(&path, stowrc, force)?;
+        for w in &plan.warnings {
+          eprintln!("rustow: warning: {w}");
+        }
+        let env_plan = plan.env_part();
+        let stowrc_plan = plan.stowrc_part();
+        if !env_plan.is_empty() {
+          print!("{}", env_plan.render_diff());
+        }
+        if !stowrc_plan.is_empty() {
+          print!("{}", stowrc_plan.render_diff());
+          if yes || prompt_init_adopt()? {
+            let written = config::write_default_with_adopted(&path, force, &plan)?;
+            println!("wrote {}", written.display());
+            if let Some(sp) = stowrc {
               println!(
                 "note: stowrc left untouched — you can remove it now ({} is inert once config.toml exists)",
-                stowrc_path.display()
+                sp.display()
               );
-              return Ok(0);
             }
-            println!("skipped — keeping defaults");
+            return Ok(0);
           }
+          println!("skipped — keeping defaults");
+        }
+        if !env_plan.is_empty() {
+          let written = config::write_default_with_adopted(&path, force, &env_plan)?;
+          println!("wrote {}", written.display());
+          return Ok(0);
         }
         let written = config::write_default(&path, force)?;
         println!("wrote {}", written.display());

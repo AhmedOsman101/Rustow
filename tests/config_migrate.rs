@@ -319,7 +319,7 @@ fn shared_migrate_stowrc_api_returns_only_gaps() {
 
   let plan = rustow::config::migrate_stowrc(&r.cfg_path, &r.stowrc).unwrap();
   assert!(plan.config_existed);
-  assert_eq!(plan.stowrc_path, r.stowrc);
+  assert_eq!(plan.stowrc_path.as_deref(), Some(r.stowrc.as_path()));
   let keys: Vec<&str> = plan.additions.iter().map(|a| a.key).collect();
   assert_eq!(keys, vec!["target", "verbose"]); // source already set -> wins
 
@@ -604,4 +604,99 @@ fn init_no_stowrc_env_skips_adoption_offer() {
     fs::read_to_string(&r.cfg_path).unwrap(),
     rustow::config::print_default()
   );
+}
+
+// --- env pre-fill in `config init` ------------------------------------------
+
+#[test]
+fn init_prefills_from_env_without_prompt() {
+  let r = rig();
+  assert!(!r.stowrc.exists());
+
+  // EOF on stdin: if a prompt ran, it would skip and leave the default.
+  r.cmd()
+    .env("DOTFILES_DIR", &r.source)
+    .env("DOTFILES_TARGET", &r.target)
+    .args(["config", "init"])
+    .write_stdin("")
+    .assert()
+    .success()
+    .stdout(contains("env -> config.toml"))
+    .stdout(contains("source = "))
+    .stdout(contains("target = "));
+
+  let text = fs::read_to_string(&r.cfg_path).unwrap();
+  assert!(
+    text.contains("# rustow — default configuration"),
+    "env pre-fill should keep the annotated default: {text}"
+  );
+  assert_eq!(
+    r.config_value("source")
+      .and_then(|v| v.as_str().map(str::to_owned)),
+    Some(r.source.to_string_lossy().into_owned())
+  );
+  assert_eq!(
+    r.config_value("target")
+      .and_then(|v| v.as_str().map(str::to_owned)),
+    Some(r.target.to_string_lossy().into_owned())
+  );
+}
+
+#[test]
+fn init_env_wins_over_stowrc_and_stowrc_fills_remaining_gaps() {
+  let r = rig();
+  r.write_stowrc(&r.stowrc_contents());
+
+  r.cmd()
+    .env("DOTFILES_DIR", &r.other_source)
+    .env("DOTFILES_TARGET", &r.target)
+    .args(["config", "init", "--yes"])
+    .write_stdin("")
+    .assert()
+    .success()
+    .stdout(contains("env -> config.toml"))
+    .stdout(contains("stowrc -> config.toml"));
+
+  // Environment wins for source/target; stowrc still supplies verbose.
+  assert_eq!(
+    r.config_value("source")
+      .and_then(|v| v.as_str().map(str::to_owned)),
+    Some(r.other_source.to_string_lossy().into_owned())
+  );
+  assert_eq!(
+    r.config_value("target")
+      .and_then(|v| v.as_str().map(str::to_owned)),
+    Some(r.target.to_string_lossy().into_owned())
+  );
+  assert_eq!(
+    r.config_value("verbose").and_then(|v| v.as_bool()),
+    Some(false)
+  );
+}
+
+#[test]
+fn init_env_source_missing_errors_and_writes_nothing() {
+  let r = rig();
+  let missing = r.home.join("no-such-dir");
+  assert!(!missing.exists());
+
+  r.cmd()
+    .env("DOTFILES_DIR", &missing)
+    .env("DOTFILES_TARGET", &r.target)
+    .args(["config", "init"])
+    .assert()
+    .failure()
+    .stderr(contains("does not exist"));
+
+  assert!(!r.cfg_path.exists());
+}
+
+#[test]
+fn migrate_stowrc_flag_is_visible_in_help() {
+  let r = rig();
+  r.cmd()
+    .args(["config", "migrate", "--help"])
+    .assert()
+    .success()
+    .stdout(contains("--stowrc"));
 }
